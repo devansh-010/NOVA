@@ -1,0 +1,27 @@
+assistant:
+  name: "NOVA"
+  wake_word: "nova"
+
+llm:
+  provider: "ollama"
+  model: "qwen2.5:7b"
+  vision_model: "qwen2.5vl:3b"
+  vision_max_width: 800
+  request_timeout: 45.0
+  base_url: "http://localhost:11434"
+  temperature: 0.2
+
+voice:
+  stt_model: "small.en"
+  stt_device: "auto"
+  stt_compute_type: "int8"
+  stt_initial_prompt: "NOVA, open app, search the web, MS Paint, play music, send file to phone."
+  tts_engine: "sapi"
+  sample_rate: 16000
+
+android:
+  adb_path: "adb"
+  default_download_dir: "/sdcard/Download"
+
+media:
+  default_music_platform: "spotify"
