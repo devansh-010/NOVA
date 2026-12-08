@@ -3,6 +3,8 @@
 from collections.abc import Callable
 from typing import Any
 
+from ..tools.browser import BrowserTools
+
 try:
     import ollama
 except ImportError:  # pragma: no cover - handled gracefully at runtime
@@ -11,18 +13,19 @@ except ImportError:  # pragma: no cover - handled gracefully at runtime
 
 SYSTEM_PROMPT = (
     "Your name is NOVA (Neural Omnichannel Virtual Agent). You are a concise, "
-    "capable voice and desktop assistant with control over the user's Windows PC "
-    "and Android phone. Always refer to yourself as NOVA (for example, if asked "
-    "to type your name, type 'NOVA'). Use the provided tools whenever the user asks "
-    "you to perform an action on their devices. Whenever the user asks what is on "
-    "their screen, asks to verify whether a task succeeded, or asks to click or play "
-    "something visible on screen (such as a YouTube video or Spotify track), call "
-    "see_screen first to inspect the screen and obtain (x, y) pixel coordinates, then "
-    "call click_at(x, y) when clicking is needed. If see_screen returns an error or "
-    "cannot locate the requested element or coordinates, report the failure to the "
-    "user and NEVER call click_at with guessed or placeholder coordinates. Keep replies "
-    "brief, clear, and direct, and never invent or recite shell commands in your spoken "
-    "output when a tool should be used instead."
+    "capable voice and desktop assistant with control over the user's Windows PC, "
+    "web browser, and Android phone. Always refer to yourself as NOVA (for example, "
+    "if asked to type your name, type 'NOVA'). Use the provided tools whenever the "
+    "user asks you to perform an action on their devices—never tell the user to click "
+    "manually when a tool can do it. Use get_open_windows (instant) when asked if an "
+    "app or website is open. Use open_webpage and search_youtube for browser/YouTube "
+    "navigation, and ALWAYS use click_youtube_video(index) instead of click_at when "
+    "asked to play or open a numbered video on YouTube (e.g. index=1 for the first "
+    "video). Reserve see_screen for visually inspecting screen contents or finding "
+    "non-YouTube coordinates to click. If see_screen returns an error or cannot locate "
+    "an element, report the failure and NEVER call click_at with guessed or placeholder "
+    "coordinates. Never mention Android or ADB when a desktop, browser, or screen tool "
+    "fails. Keep replies brief, clear, and direct."
 )
 
 
@@ -34,14 +37,16 @@ class NovaBrain:
         model: str,
         desktop_tools: Any,
         android_bridge: Any,
+        browser_tools: Any = None,
         base_url: str = "http://localhost:11434",
         temperature: float = 0.2,
         max_tool_rounds: int = 5,
-        timeout: float = 45.0,
+        timeout: float = 60.0,
     ) -> None:
         self.model = model
         self.desktop = desktop_tools
         self.android = android_bridge
+        self.browser = browser_tools if browser_tools is not None else BrowserTools()
         self.base_url = base_url
         self.temperature = temperature
         self.max_tool_rounds = max_tool_rounds
@@ -144,8 +149,10 @@ class NovaBrain:
         ) -> str:
             """Capture and inspect the current Windows screen using the local vision model.
 
+            Use this only when you need to visually read screen contents or find where to click.
+
             Args:
-                question: What to check or locate on screen (e.g. open apps, task verification, or clickable (x, y) pixel coordinates).
+                question: What to check or locate on screen (e.g. visual text or clickable (x, y) pixel coordinates).
             """
             return self.desktop.see_screen(question=question)
 
@@ -158,6 +165,36 @@ class NovaBrain:
                 double_click: Set True to double-click instead of single-click.
             """
             return self.desktop.click_at(x=x, y=y, double_click=double_click)
+
+        def get_open_windows() -> str:
+            """Use this first to check what apps, browser tabs, or windows (such as YouTube, Chrome, Spotify, Notepad) are currently open on the PC."""
+            return self.desktop.get_open_windows()
+
+        def open_webpage(url: str) -> str:
+            """Open a webpage URL in NOVA's controlled Playwright browser.
+
+            Args:
+                url: Website URL or domain (e.g. 'https://youtube.com' or 'wikipedia.org').
+            """
+            return self.browser.open_webpage(url)
+
+        def search_youtube(query: str) -> str:
+            """Open YouTube in NOVA's controlled browser and search for a query.
+
+            Args:
+                query: Search terms for YouTube (e.g. 'lo-fi beats', 'python tutorial').
+            """
+            return self.browser.search_youtube(query)
+
+        def click_youtube_video(index: int = 1) -> str:
+            """Click and play the Nth (1-based) visible video on the current YouTube page.
+
+            Use this instead of click_at whenever asked to play or open a numbered YouTube video.
+
+            Args:
+                index: 1-based video position (1 for first video, 2 for second, etc.).
+            """
+            return self.browser.click_youtube_video(index=index)
 
         def check_android_connection() -> str:
             """Check whether an Android phone is currently connected via ADB."""
@@ -184,9 +221,13 @@ class NovaBrain:
             open_app,
             close_app,
             open_url,
+            open_webpage,
             search_web,
+            search_youtube,
+            click_youtube_video,
             type_text,
             click_at,
+            get_open_windows,
             see_screen,
             paint_in_mspaint,
             play_music,

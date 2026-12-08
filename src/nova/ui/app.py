@@ -14,12 +14,12 @@ from ..voice.stt import extract_wake_command
 
 try:
     from PySide6.QtCore import (
+        QEvent,
         QObject,
         QPointF,
         QRectF,
         QSize,
         Qt,
-        QThread,
         QTimer,
         Signal,
     )
@@ -293,6 +293,162 @@ if PYSIDE6_AVAILABLE:
         painter.end()
         return QIcon(pixmap)
 
+    class _MiniStatusDot(QWidget):
+        """Compact glowing indicator dot for the floating mini pill HUD."""
+
+        _COLORS = {
+            NovaState.IDLE: QColor("#00D4FF"),
+            NovaState.LISTENING: QColor("#00FFC6"),
+            NovaState.THINKING: QColor("#FFB703"),
+            NovaState.SPEAKING: QColor("#7B61FF"),
+        }
+
+        def __init__(self, parent: QWidget | None = None) -> None:
+            super().__init__(parent)
+            self._state = NovaState.IDLE
+            self.setFixedSize(16, 16)
+
+        def set_state(self, state: NovaState) -> None:
+            self._state = state
+            self.update()
+
+        def paintEvent(self, _event: Any) -> None:
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.Antialiasing)
+            color = self._COLORS[self._state]
+            glow = QColor(color)
+            glow.setAlpha(95)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(glow)
+            painter.drawEllipse(1, 1, 14, 14)
+            painter.setBrush(color)
+            painter.drawEllipse(4, 4, 8, 8)
+
+    class NovaMiniOverlay(QWidget):
+        """Top-center frameless always-on-top mini pill HUD."""
+
+        talk_requested = Signal()
+        restore_requested = Signal()
+
+        _STATE_LABELS = {
+            NovaState.IDLE: "Idle",
+            NovaState.LISTENING: "Listening...",
+            NovaState.THINKING: "Thinking...",
+            NovaState.SPEAKING: "Speaking...",
+        }
+
+        def __init__(self, parent: QWidget | None = None) -> None:
+            super().__init__(parent)
+            self.setWindowFlags(
+                Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+            )
+            self.setAttribute(Qt.WA_TranslucentBackground, True)
+            self.setFixedSize(460, 48)
+            self._state = NovaState.IDLE
+
+            outer = QHBoxLayout(self)
+            outer.setContentsMargins(0, 0, 0, 0)
+
+            pill = QFrame(self)
+            pill.setObjectName("miniPill")
+            pill.setStyleSheet(
+                """
+                QFrame#miniPill {
+                    background-color: rgba(8, 16, 30, 238);
+                    border: 1px solid #00D4FF;
+                    border-radius: 22px;
+                }
+                QLabel#miniState {
+                    color: #00E5FF;
+                    font-family: "Segoe UI";
+                    font-size: 11px;
+                    font-weight: 700;
+                }
+                QLabel#miniActivity {
+                    color: #DCEEFF;
+                    font-family: "Segoe UI";
+                    font-size: 11px;
+                }
+                QPushButton {
+                    background-color: #0E2A47;
+                    border: 1px solid #1E6A9E;
+                    border-radius: 13px;
+                    padding: 4px 11px;
+                    color: #E6F7FF;
+                    font-size: 11px;
+                    font-weight: 600;
+                }
+                QPushButton:hover {
+                    background-color: #15406B;
+                    border-color: #00E5FF;
+                }
+                QPushButton:disabled {
+                    color: #5E7B96;
+                    border-color: #15314B;
+                }
+                """
+            )
+            pill_layout = QHBoxLayout(pill)
+            pill_layout.setContentsMargins(14, 6, 10, 6)
+            pill_layout.setSpacing(8)
+
+            self.status_dot = _MiniStatusDot(pill)
+            self.state_label = QLabel("Idle", pill)
+            self.state_label.setObjectName("miniState")
+            self.state_label.setMinimumWidth(68)
+
+            self.activity_label = QLabel("NOVA standing by", pill)
+            self.activity_label.setObjectName("miniActivity")
+
+            self.talk_btn = QPushButton("Talk", pill)
+            self.talk_btn.setFixedHeight(26)
+            self.talk_btn.clicked.connect(self.talk_requested.emit)
+
+            self.restore_btn = QPushButton("HUD", pill)
+            self.restore_btn.setFixedHeight(26)
+            self.restore_btn.setToolTip("Restore full NOVA HUD")
+            self.restore_btn.clicked.connect(self.restore_requested.emit)
+
+            pill_layout.addWidget(self.status_dot)
+            pill_layout.addWidget(self.state_label)
+            pill_layout.addWidget(self.activity_label, stretch=1)
+            pill_layout.addWidget(self.talk_btn)
+            pill_layout.addWidget(self.restore_btn)
+            outer.addWidget(pill)
+
+            self.reposition_top_center()
+
+        def reposition_top_center(self) -> None:
+            """Position the floating pill at the top-center of the primary screen."""
+            screen = QApplication.primaryScreen()
+            if screen is None:
+                return
+            geom = screen.availableGeometry()
+            x = geom.x() + (geom.width() - self.width()) // 2
+            y = geom.y() + 12
+            self.move(x, y)
+
+        def set_state(self, state: NovaState) -> None:
+            """Update the mini orb color and state text."""
+            self._state = state
+            self.status_dot.set_state(state)
+            self.state_label.setText(self._STATE_LABELS.get(state, state.value))
+
+        def set_activity(self, text: str) -> None:
+            """Display a compact single-line summary of recent speech or tool activity."""
+            cleaned = " ".join(text.split())
+            if len(cleaned) > 42:
+                cleaned = f"{cleaned[:39]}..."
+            self.activity_label.setText(cleaned)
+
+        def set_busy(self, busy: bool) -> None:
+            """Disable quick Talk while a command is actively running."""
+            self.talk_btn.setEnabled(not busy)
+
+        def mouseDoubleClickEvent(self, event: Any) -> None:
+            self.restore_requested.emit()
+            super().mouseDoubleClickEvent(event)
+
     class NovaMainWindow(QMainWindow):
         """Main Jarvis HUD window for N.O.V.A."""
 
@@ -332,6 +488,7 @@ if PYSIDE6_AVAILABLE:
             )
 
             self._build_ui(wake_word)
+            self._setup_mini_overlay()
             self._setup_tray()
             self._refresh_status_async()
 
@@ -499,10 +656,15 @@ if PYSIDE6_AVAILABLE:
             self.verbal_toggle.setChecked(True)
             self.verbal_toggle.toggled.connect(self._on_verbal_toggled)
 
+            self.mini_btn = QPushButton("Mini Pill")
+            self.mini_btn.setToolTip("Minimize to top-center floating pill HUD")
+            self.mini_btn.clicked.connect(self._minimize_to_mini_hud)
+
             controls_row.addStretch(1)
             controls_row.addWidget(self.talk_btn)
             controls_row.addWidget(self.wake_toggle)
             controls_row.addWidget(self.verbal_toggle)
+            controls_row.addWidget(self.mini_btn)
             controls_row.addStretch(1)
             hud_layout.addLayout(controls_row)
             layout.addWidget(hud_card)
@@ -528,6 +690,20 @@ if PYSIDE6_AVAILABLE:
             input_row.addWidget(self.cmd_input, stretch=1)
             input_row.addWidget(self.send_btn)
             layout.addLayout(input_row)
+
+        def _setup_mini_overlay(self) -> None:
+            self.mini_overlay = NovaMiniOverlay()
+            self.mini_overlay.talk_requested.connect(self._on_talk_clicked)
+            self.mini_overlay.restore_requested.connect(self._restore_from_tray)
+
+        def _show_mini_overlay(self) -> None:
+            self.mini_overlay.reposition_top_center()
+            self.mini_overlay.show()
+            self.mini_overlay.raise_()
+
+        def _minimize_to_mini_hud(self) -> None:
+            self.showMinimized()
+            self._show_mini_overlay()
 
         def _setup_tray(self) -> None:
             self.tray_icon: QSystemTrayIcon | None = None
@@ -556,9 +732,18 @@ if PYSIDE6_AVAILABLE:
             self.tray_icon = tray
 
         def _restore_from_tray(self) -> None:
+            self.mini_overlay.hide()
             self.showNormal()
             self.raise_()
             self.activateWindow()
+
+        def changeEvent(self, event: Any) -> None:
+            if event.type() == QEvent.Type.WindowStateChange:
+                if self.isMinimized():
+                    self._show_mini_overlay()
+                elif self.isVisible():
+                    self.mini_overlay.hide()
+            super().changeEvent(event)
 
         def _on_tray_activated(self, reason: Any) -> None:
             if reason in (
@@ -577,32 +762,46 @@ if PYSIDE6_AVAILABLE:
                     pass
             if self.tray_icon is not None:
                 self.tray_icon.hide()
+            self.mini_overlay.close()
             QApplication.quit()
 
         def closeEvent(self, event: Any) -> None:
             if not self._quitting and self.tray_icon is not None and self.tray_icon.isVisible():
                 event.ignore()
                 self.hide()
+                self._show_mini_overlay()
                 if not self._tray_notified:
                     self._tray_notified = True
                     self.tray_icon.showMessage(
                         "N.O.V.A.",
-                        "Running in the system tray. Click the icon to reopen.",
+                        "Running in the system tray. Click the icon or mini pill to reopen.",
                         QSystemTrayIcon.MessageIcon.Information,
                         2500,
                     )
                 return
             self._wake_stop_event.set()
+            self.mini_overlay.close()
             super().closeEvent(event)
 
         def _on_state_changed(self, state: NovaState) -> None:
             self.orb.set_state(state)
+            self.mini_overlay.set_state(state)
 
         def _set_busy(self, busy: bool) -> None:
             self.talk_btn.setEnabled(not busy)
             self.send_btn.setEnabled(not busy)
+            self.mini_overlay.set_busy(busy)
 
         def _append_log(self, role: str, message: str) -> None:
+            if role in ("VOICE", "YOU"):
+                self.mini_overlay.set_activity(f'Heard: "{message}"')
+            elif role == "TOOL":
+                tool_name = message.split("(", 1)[0].strip()
+                self.mini_overlay.set_activity(f"Tool: {tool_name}")
+            elif role == "NOVA":
+                self.mini_overlay.set_activity(f"NOVA: {message}")
+            else:
+                self.mini_overlay.set_activity(message)
             colors = {
                 "YOU": "#7CE8FF",
                 "VOICE": "#52FFB8",

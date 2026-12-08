@@ -12,6 +12,7 @@ import numpy as np
 
 from src.nova.brain.llm import SYSTEM_PROMPT, NovaBrain
 from src.nova.main import main, parse_args
+from src.nova.tools.browser import BrowserTools
 from src.nova.tools.desktop import DesktopTools, _enable_dpi_awareness
 from src.nova.ui.app import (
     PYSIDE6_AVAILABLE,
@@ -352,21 +353,46 @@ class TestDesktopTools(unittest.TestCase):
             self.assertIn("(640, 360)", pos_res)
             self.assertIn("1920x1080", pos_res)
 
+    def test_get_open_windows_lists_visible_and_foreground(self) -> None:
+        tools = DesktopTools()
+        windows = {
+            1: (True, "YouTube - Google Chrome"),
+            2: (False, "Hidden Background Window"),
+            3: (True, ""),
+            4: (True, "Spotify Free"),
+            5: (True, "YouTube - Google Chrome"),  # duplicate title
+        }
+
+        fake_win32gui = MagicMock()
+        fake_win32gui.EnumWindows.side_effect = lambda cb, extra: [
+            cb(hwnd, extra) for hwnd in windows
+        ]
+        fake_win32gui.IsWindowVisible.side_effect = lambda hwnd: windows[hwnd][0]
+        fake_win32gui.GetWindowText.side_effect = lambda hwnd: windows[hwnd][1]
+        fake_win32gui.GetForegroundWindow.return_value = 1
+
+        with patch("src.nova.tools.desktop.win32gui", fake_win32gui):
+            result = tools.get_open_windows()
+
+        self.assertIn("Foreground window: YouTube - Google Chrome", result)
+        self.assertIn("Open windows (2): YouTube - Google Chrome, Spotify Free", result)
+
+        with patch("src.nova.tools.desktop.win32gui", None):
+            self.assertIn("unavailable", tools.get_open_windows())
+
     def test_see_screen_captures_jpeg_and_queries_vision_model(self) -> None:
         from PIL import Image
 
-        tools = DesktopTools(
-            vision_model="qwen2.5vl:3b",
-            ollama_base_url="http://localhost:11434",
-        )
-        self.assertEqual(tools.vision_max_width, 800)
-        self.assertEqual(tools.vision_timeout, 45.0)
+        tools = DesktopTools()
+        self.assertEqual(tools.vision_model, "moondream")
+        self.assertEqual(tools.vision_max_width, 640)
+        self.assertEqual(tools.vision_timeout, 60.0)
 
         fake_img = Image.new("RGBA", (1920, 1080), color=(10, 20, 30, 255))
         mock_client = MagicMock()
         mock_client.chat.return_value = SimpleNamespace(
             message=SimpleNamespace(
-                content="Chrome is open on YouTube. First video thumbnail is around (400, 225)."
+                content="Chrome is open on YouTube. First video thumbnail is around (320, 180)."
             )
         )
 
@@ -378,28 +404,45 @@ class TestDesktopTools(unittest.TestCase):
             mock_ollama.Client.return_value = mock_client
             result = tools.see_screen("Where is the first YouTube video?")
 
-        # (400, 225) in 800x450 scales back to (960, 540) in 1920x1080
+        # (320, 180) in 640x360 scales back to (960, 540) in 1920x1080
         self.assertIn("(960, 540)", result)
         self.assertIn("1920x1080", result)
         mock_ollama.Client.assert_called_once_with(
             host="http://localhost:11434",
-            timeout=45.0,
+            timeout=60.0,
         )
         chat_kwargs = mock_client.chat.call_args.kwargs
-        self.assertEqual(chat_kwargs["model"], "qwen2.5vl:3b")
+        self.assertEqual(chat_kwargs["model"], "moondream")
         self.assertEqual(chat_kwargs["keep_alive"], 0)
         self.assertEqual(chat_kwargs["options"], {"temperature": 0.1, "num_predict": 180})
 
         msg = chat_kwargs["messages"][0]
-        self.assertIn("800x450", msg["content"])
-        self.assertIn("1920x1080", msg["content"])
-        self.assertIn("2-4 short lines", msg["content"])
+        self.assertIn("640x360", msg["content"])
+        self.assertIn("pixel coordinates", msg["content"])
         self.assertIn("Where is the first YouTube video?", msg["content"])
         img_bytes = msg["images"][0]
         self.assertTrue(img_bytes.startswith(b"\xff\xd8"))
         with Image.open(io.BytesIO(img_bytes)) as sent_img:
-            self.assertEqual(sent_img.size, (800, 450))
+            self.assertEqual(sent_img.size, (640, 360))
             self.assertEqual(sent_img.format, "JPEG")
+
+        # Non-coordinate question uses minimal prompt without coordinate instructions
+        with (
+            patch("src.nova.tools.desktop.pyautogui") as mock_gui,
+            patch("src.nova.tools.desktop.ollama") as mock_ollama,
+        ):
+            mock_gui.screenshot.return_value = fake_img
+            mock_ollama.Client.return_value = mock_client
+            mock_client.chat.return_value = SimpleNamespace(
+                message=SimpleNamespace(content=""),
+                done_reason="stop",
+                eval_count=0,
+            )
+            empty_res = tools.see_screen("What is open right now?")
+        simple_prompt = mock_client.chat.call_args.kwargs["messages"][0]["content"]
+        self.assertEqual(simple_prompt, "Look at this screenshot. What is open right now?")
+        self.assertIn("empty response", empty_res)
+        self.assertIn("done_reason='stop'", empty_res)
 
         with (
             patch("src.nova.tools.desktop.pyautogui") as mock_gui,
@@ -409,7 +452,7 @@ class TestDesktopTools(unittest.TestCase):
             mock_ollama.Client.return_value = mock_client
             mock_client.chat.side_effect = TimeoutError("read timed out")
             timeout_res = tools.see_screen()
-        self.assertIn("timed out after 45s", timeout_res)
+        self.assertIn("timed out after 60s", timeout_res)
 
         with patch("src.nova.tools.desktop.pyautogui") as mock_gui:
             mock_gui.screenshot.side_effect = OSError("screen grab failed")
@@ -431,13 +474,19 @@ class TestDesktopTools(unittest.TestCase):
         desktop.play_music.return_value = "Opened Spotify search for 'Daft Punk'."
         desktop.see_screen.return_value = "YouTube video visible at (480, 360)."
         desktop.click_at.return_value = "Clicked at (480, 360) (cursor verified at (480, 360))."
+        desktop.get_open_windows.return_value = "Foreground window: Chrome\nOpen windows (1): Chrome"
+        browser = MagicMock()
+        browser.open_webpage.return_value = "Opened https://github.com."
+        browser.search_youtube.return_value = "Searched YouTube for 'lofi beats'."
+        browser.click_youtube_video.return_value = "Playing YouTube video #1: 'Lofi Radio'."
         android = MagicMock()
 
         with patch("src.nova.brain.llm.ollama") as mock_ollama:
             brain = NovaBrain(
-                model="qwen2.5:7b",
+                model="nova",
                 desktop_tools=desktop,
                 android_bridge=android,
+                browser_tools=browser,
                 timeout=30.0,
             )
         mock_ollama.Client.assert_called_once_with(
@@ -445,13 +494,20 @@ class TestDesktopTools(unittest.TestCase):
             timeout=30.0,
         )
         self.assertIn("Your name is NOVA", SYSTEM_PROMPT)
+        self.assertIn("get_open_windows", SYSTEM_PROMPT)
+        self.assertIn("click_youtube_video", SYSTEM_PROMPT)
         self.assertIn("see_screen", SYSTEM_PROMPT)
         self.assertIn("NEVER call click_at with guessed", SYSTEM_PROMPT)
+        self.assertIn("Never mention Android", SYSTEM_PROMPT)
         for tool_name in (
             "close_app",
             "open_url",
+            "open_webpage",
             "type_text",
             "click_at",
+            "get_open_windows",
+            "search_youtube",
+            "click_youtube_video",
             "see_screen",
             "paint_in_mspaint",
             "play_music",
@@ -462,6 +518,10 @@ class TestDesktopTools(unittest.TestCase):
 
         self.assertIn("Spotify", brain.tool_map["play_music"]("Daft Punk"))
         desktop.play_music.assert_called_once_with(query="Daft Punk", platform="spotify")
+        self.assertIn("Foreground window: Chrome", brain.tool_map["get_open_windows"]())
+        self.assertIn("github.com", brain.tool_map["open_webpage"]("github.com"))
+        self.assertIn("lofi beats", brain.tool_map["search_youtube"]("lofi beats"))
+        self.assertIn("Playing YouTube video #1", brain.tool_map["click_youtube_video"](1))
         self.assertIn("(480, 360)", brain.tool_map["see_screen"]("Find video"))
         self.assertIn("Clicked at (480, 360)", brain.tool_map["click_at"](480, 360))
 
@@ -600,10 +660,11 @@ class TestUIControllerAndWiring(unittest.TestCase):
         mock_run_ui.assert_called_once()
 
     @unittest.skipUnless(PYSIDE6_AVAILABLE, "PySide6 not installed")
-    def test_pyside6_window_instantiates_offscreen(self) -> None:
+    def test_pyside6_window_and_mini_overlay_offscreen(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import Qt
         from PySide6.QtWidgets import QApplication
-        from src.nova.ui.app import NovaMainWindow
+        from src.nova.ui.app import NovaMainWindow, NovaMiniOverlay
 
         app = QApplication.instance() or QApplication([])
         brain = MagicMock()
@@ -618,14 +679,114 @@ class TestUIControllerAndWiring(unittest.TestCase):
                 stt=stt,
                 tts=tts,
                 android=android,
-                model_name="qwen2.5:7b",
+                model_name="nova",
                 base_url="http://localhost:11434",
             )
             win.orb.set_state(NovaState.SPEAKING)
             self.assertEqual(win.windowTitle(), "N.O.V.A. — Neural Omnichannel Virtual Agent")
+
+            # Verify mini overlay flags, state/activity updates, and show/hide lifecycle
+            self.assertIsInstance(win.mini_overlay, NovaMiniOverlay)
+            flags = win.mini_overlay.windowFlags()
+            self.assertTrue(bool(flags & Qt.FramelessWindowHint))
+            self.assertTrue(bool(flags & Qt.WindowStaysOnTopHint))
+            self.assertTrue(bool(flags & Qt.Tool))
+
+            win._on_state_changed(NovaState.LISTENING)
+            self.assertEqual(win.mini_overlay.state_label.text(), "Listening...")
+            win._append_log("VOICE", "Open YouTube")
+            self.assertEqual(win.mini_overlay.activity_label.text(), 'Heard: "Open YouTube"')
+            win._append_log("TOOL", "click_youtube_video(index=1) -> Playing")
+            self.assertEqual(win.mini_overlay.activity_label.text(), "Tool: click_youtube_video")
+
+            win._minimize_to_mini_hud()
+            app.processEvents()
+            self.assertTrue(win.mini_overlay.isVisible())
+
+            win._restore_from_tray()
+            app.processEvents()
+            self.assertFalse(win.mini_overlay.isVisible())
+
             win._quitting = True
             win.close()
         app.processEvents()
+
+
+class TestBrowserTools(unittest.TestCase):
+    def test_open_webpage_search_youtube_and_click_video(self) -> None:
+        fake_vid_1 = MagicMock()
+        fake_vid_1.is_visible.return_value = True
+        fake_vid_1.get_attribute.side_effect = lambda attr: {
+            "href": "/watch?v=abc123",
+            "title": "First Lofi Video",
+        }.get(attr)
+
+        fake_vid_dup = MagicMock()
+        fake_vid_dup.is_visible.return_value = True
+        fake_vid_dup.get_attribute.side_effect = lambda attr: {
+            "href": "/watch?v=abc123",
+            "title": "First Lofi Video",
+        }.get(attr)
+
+        fake_vid_2 = MagicMock()
+        fake_vid_2.is_visible.return_value = True
+        fake_vid_2.get_attribute.side_effect = lambda attr: {
+            "href": "/watch?v=xyz789",
+            "title": "Second Jazz Mix",
+        }.get(attr)
+
+        fake_hidden = MagicMock()
+        fake_hidden.is_visible.return_value = False
+
+        fake_page = MagicMock()
+        fake_page.is_closed.return_value = False
+        fake_page.title.return_value = "GitHub"
+        fake_page.url = "https://www.youtube.com/results?search_query=lofi"
+        fake_page.locator.return_value.all.return_value = [
+            fake_hidden,
+            fake_vid_1,
+            fake_vid_dup,
+            fake_vid_2,
+        ]
+
+        fake_context = MagicMock()
+        fake_context.new_page.return_value = fake_page
+        fake_browser = MagicMock()
+        fake_browser.is_connected.return_value = True
+        fake_browser.new_context.return_value = fake_context
+        fake_pw = MagicMock()
+        fake_pw.chromium.launch.return_value = fake_browser
+
+        with patch("src.nova.tools.browser.sync_playwright") as mock_sync_pw:
+            mock_sync_pw.return_value.start.return_value = fake_pw
+            bt = BrowserTools(headless=True)
+            try:
+                open_res = bt.open_webpage("github.com")
+                self.assertEqual(open_res, "Opened https://github.com (GitHub).")
+                fake_page.goto.assert_called_with(
+                    "https://github.com",
+                    wait_until="domcontentloaded",
+                    timeout=20000,
+                )
+
+                yt_res = bt.search_youtube("lofi beats")
+                self.assertEqual(yt_res, "Searched YouTube for 'lofi beats'.")
+                fake_page.goto.assert_called_with(
+                    "https://www.youtube.com/results?search_query=lofi+beats",
+                    wait_until="domcontentloaded",
+                    timeout=20000,
+                )
+
+                click_res = bt.click_youtube_video(2)
+                self.assertEqual(click_res, "Playing YouTube video #2: 'Second Jazz Mix'.")
+                fake_vid_2.scroll_into_view_if_needed.assert_called_once()
+                fake_vid_2.click.assert_called_once()
+
+                oob_res = bt.click_youtube_video(5)
+                self.assertIn("Only found 2 visible YouTube videos", oob_res)
+                self.assertIn("1 or greater", bt.click_youtube_video(0))
+            finally:
+                bt.close()
 
 
 if __name__ == "__main__":

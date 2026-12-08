@@ -3,6 +3,7 @@
 import ctypes
 from ctypes import POINTER, cast
 from io import BytesIO
+import logging
 import math
 import os
 from pathlib import Path
@@ -86,6 +87,7 @@ _VK_VOLUME_KEYS: dict[str, tuple[int, str]] = {
     "up": (0xAF, "volumeup"),
 }
 
+_LOGGER = logging.getLogger(__name__)
 _AUDIO_EXTENSIONS = {".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".wma"}
 
 _APP_ALIASES: dict[str, dict[str, object]] = {
@@ -255,10 +257,10 @@ class DesktopTools:
         spotify_load_delay: float = 2.0,
         spotify_auto_play: bool = True,
         spotify_window_timeout: float = 8.0,
-        vision_model: str = "qwen2.5vl:3b",
+        vision_model: str = "moondream",
         ollama_base_url: str = "http://localhost:11434",
-        vision_max_width: int = 800,
-        vision_timeout: float = 45.0,
+        vision_max_width: int = 640,
+        vision_timeout: float = 60.0,
     ) -> None:
         _enable_dpi_awareness()
         self.open_delay = open_delay
@@ -399,17 +401,24 @@ class DesktopTools:
         exact_matches: list[int] = []
         partial_matches: list[int] = []
 
-        def _enum_cb(hwnd: int, _extra: object) -> None:
-            if not win32gui.IsWindowVisible(hwnd):
-                return
-            title = (win32gui.GetWindowText(hwnd) or "").strip()
+        def _enum_cb(hwnd: int, _extra: object) -> bool:
+            try:
+                if not win32gui.IsWindowVisible(hwnd):
+                    return True
+                title = (win32gui.GetWindowText(hwnd) or "").strip()
+            except Exception:
+                return True
             lowered = title.lower()
             if lowered == needle or lowered.endswith(f"- {needle}"):
                 exact_matches.append(hwnd)
             elif needle in lowered:
                 partial_matches.append(hwnd)
+            return True
 
-        win32gui.EnumWindows(_enum_cb, None)
+        try:
+            win32gui.EnumWindows(_enum_cb, None)
+        except Exception:
+            return None
         if exact_matches:
             return exact_matches[0]
         if partial_matches:
@@ -445,6 +454,67 @@ class DesktopTools:
             return None
         left, top, right, bottom = win32gui.GetWindowRect(hwnd)
         return (int(left), int(top), int(right), int(bottom))
+
+    def get_open_windows(self) -> str:
+        """List all visible open window titles and the active foreground window."""
+        if win32gui is None:
+            return "Window enumeration is unavailable (win32gui not installed)."
+
+        titles: list[str] = []
+        seen: set[str] = set()
+
+        def _enum_cb(hwnd: int, _extra: object) -> bool:
+            try:
+                if not win32gui.IsWindowVisible(hwnd):
+                    return True
+                title = (win32gui.GetWindowText(hwnd) or "").strip()
+            except Exception:
+                return True
+            if title and title not in seen:
+                seen.add(title)
+                titles.append(title)
+            return True
+
+        enum_error: str | None = None
+        try:
+            win32gui.EnumWindows(_enum_cb, None)
+        except Exception as exc:
+            enum_error = str(exc)
+
+        if enum_error is not None and not titles:
+            res = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "Get-Process | Where-Object { $_.MainWindowTitle } | Select-Object -ExpandProperty MainWindowTitle",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            for line in res.stdout.splitlines():
+                cleaned = line.strip()
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    titles.append(cleaned)
+
+        fg_title = ""
+        try:
+            fg_hwnd = win32gui.GetForegroundWindow()
+            if fg_hwnd:
+                fg_title = (win32gui.GetWindowText(fg_hwnd) or "").strip()
+        except Exception:
+            fg_title = ""
+
+        if not titles:
+            if enum_error is not None:
+                return f"Could not enumerate windows: {enum_error}"
+            return "No visible open windows found."
+        return (
+            f"Foreground window: {fg_title or 'None'}\n"
+            f"Open windows ({len(titles)}): {', '.join(titles)}"
+        )
 
     def open_url(self, url: str) -> str:
         """Open a URL in the user's default web browser."""
@@ -564,17 +634,17 @@ class DesktopTools:
         except Exception as exc:
             return f"Could not capture screen: {exc}"
 
-        prompt = (
-            f"Image dimensions: {img_w}x{img_h} pixels "
-            f"(real screen resolution: {orig_w}x{orig_h}; "
-            f"top-left is (0, 0), bottom-right is ({img_w}, {img_h})).\n"
-            "Answer concisely in 2-4 short lines. Identify open apps, visible media, "
-            "and whether any recent action succeeded. When asked about clickable items "
-            "(such as a YouTube video, Spotify Play button, link, or button), include "
-            f"approximate (x, y) pixel coordinates within {img_w}x{img_h}. "
-            "If the element is not visible, state that clearly.\n\n"
-            f"Question: {question}"
+        needs_coords = any(
+            kw in question.lower()
+            for kw in ("click", "locate", "find", "where", "coordinate", "button", "play")
         )
+        if needs_coords:
+            prompt = (
+                f"Look at this screenshot ({img_w}x{img_h}). "
+                f"{question} Include approximate (x, y) pixel coordinates."
+            )
+        else:
+            prompt = f"Look at this screenshot. {question}"
 
         try:
             client = ollama.Client(
@@ -605,9 +675,21 @@ class DesktopTools:
                 )
             return f"Could not analyze screen with '{self.vision_model}': {exc}"
 
-        raw_reply = (response.message.content or "").strip()
+        raw_reply = (getattr(response.message, "content", None) or "").strip()
         if not raw_reply:
-            return "No visual description returned."
+            done_reason = getattr(response, "done_reason", None)
+            eval_count = getattr(response, "eval_count", None)
+            _LOGGER.warning(
+                "Vision model '%s' returned empty response (done_reason=%r, eval_count=%r, bytes=%d)",
+                self.vision_model,
+                done_reason,
+                eval_count,
+                len(image_bytes),
+            )
+            return (
+                f"Vision model '{self.vision_model}' returned an empty response "
+                f"(done_reason={done_reason!r}, eval_count={eval_count}, image_bytes={len(image_bytes)})."
+            )
         return self._scale_vision_coordinates(raw_reply, (img_w, img_h), (orig_w, orig_h))
 
     @staticmethod

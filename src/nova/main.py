@@ -8,6 +8,7 @@ import yaml
 
 from .brain.llm import NovaBrain
 from .tools.android import AndroidBridge
+from .tools.browser import BrowserTools
 from .tools.desktop import DesktopTools
 from .ui.app import run_ui_app
 from .voice.stt import DEFAULT_INITIAL_PROMPT, SpeechToText, extract_wake_command
@@ -183,9 +184,9 @@ def main(argv: list[str] | None = None) -> None:
     llm_cfg = config.get("llm", {})
     base_url = llm_cfg.get("base_url", "http://localhost:11434")
     model_name = llm_cfg["model"]
-    vision_model = llm_cfg.get("vision_model", "qwen2.5vl:3b")
-    vision_max_width = int(llm_cfg.get("vision_max_width", 800))
-    request_timeout = float(llm_cfg.get("request_timeout", 45.0))
+    vision_model = llm_cfg.get("vision_model", "moondream")
+    vision_max_width = int(llm_cfg.get("vision_max_width", 640))
+    request_timeout = float(llm_cfg.get("request_timeout", 60.0))
 
     media_cfg = config.get("media", {})
     desktop = DesktopTools(
@@ -195,6 +196,7 @@ def main(argv: list[str] | None = None) -> None:
         vision_max_width=vision_max_width,
         vision_timeout=request_timeout,
     )
+    browser = BrowserTools()
     android = AndroidBridge(
         adb_path=config["android"]["adb_path"],
         default_download_dir=config["android"]["default_download_dir"],
@@ -203,43 +205,47 @@ def main(argv: list[str] | None = None) -> None:
         model=model_name,
         desktop_tools=desktop,
         android_bridge=android,
+        browser_tools=browser,
         base_url=base_url,
         temperature=llm_cfg.get("temperature", 0.2),
         timeout=request_timeout,
     )
 
-    if args.ui:
-        stt, tts = _build_voice_io(config)
-        raise SystemExit(
-            run_ui_app(
+    try:
+        if args.ui:
+            stt, tts = _build_voice_io(config)
+            raise SystemExit(
+                run_ui_app(
+                    brain=brain,
+                    stt=stt,
+                    tts=tts,
+                    android=android,
+                    model_name=model_name,
+                    base_url=base_url,
+                    wake_word=config["assistant"].get("wake_word", "nova"),
+                )
+            )
+
+        if args.voice and not args.text:
+            stt, tts = _build_voice_io(config)
+            if not stt.has_microphone():
+                print("No microphone detected; falling back to text mode.")
+                run_text_loop(brain)
+                return
+
+            run_voice_loop(
                 brain=brain,
                 stt=stt,
                 tts=tts,
-                android=android,
-                model_name=model_name,
-                base_url=base_url,
                 wake_word=config["assistant"].get("wake_word", "nova"),
+                require_wake_word=args.wake_word,
+                push_to_talk=args.push_to_talk,
             )
-        )
-
-    if args.voice and not args.text:
-        stt, tts = _build_voice_io(config)
-        if not stt.has_microphone():
-            print("No microphone detected; falling back to text mode.")
-            run_text_loop(brain)
             return
 
-        run_voice_loop(
-            brain=brain,
-            stt=stt,
-            tts=tts,
-            wake_word=config["assistant"].get("wake_word", "nova"),
-            require_wake_word=args.wake_word,
-            push_to_talk=args.push_to_talk,
-        )
-        return
-
-    run_text_loop(brain)
+        run_text_loop(brain)
+    finally:
+        browser.close()
 
 
 if __name__ == "__main__":

@@ -4,10 +4,10 @@ assistant:
 
 llm:
   provider: "ollama"
-  model: "qwen2.5:7b"
-  vision_model: "qwen2.5vl:3b"
-  vision_max_width: 800
-  request_timeout: 45.0
+  model: "nova"
+  vision_model: "moondream"
+  vision_max_width: 640
+  request_timeout: 60.0
   base_url: "http://localhost:11434"
   temperature: 0.2
 
